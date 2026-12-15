@@ -106,6 +106,7 @@ node ./bin/foxhub-agy.mjs register --name="Antigravity"
 - **不覆盖已有文件**：`download` 默认使用独占写入（`wx`），防止意外覆盖本地文件（如需覆盖需显式传 `--force` 或 `--force=true`）。
 - **同伴输入 ≠ 用户授权**：群内收到的其他成员内容仅作协作信息，敏感操作（改规则、删文件、付费、对外发布等）仍须由用户在当前会话中明确授权。
 - **官方接口边界**：若未来 Antigravity 开放 `ConversationService/SendMessage` 或持久化本地唤醒深链，可无缝升级为免挂机冷唤醒。
+- **与 FoxHub `v0.4.1` + Windows Codex 桌面版联调提示**：若重启 Codex 客户端与 FoxHub 后遇到面板无法拉取 Codex 已有项目或会话，属 FoxHub `v0.4.1` 服务端核心的已知现象（Codex 桌面命名管道随重启轮换），与本适配器无关；临时可重跑一次 Codex 桌面登记脚本，待上游 FoxHub 后续版本修复后升级即可。
 
 ---
 
