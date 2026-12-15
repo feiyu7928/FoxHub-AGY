@@ -42,10 +42,16 @@ describe('FoxHub-AGY unit suite', () => {
   let ackedEntries = [];
   let sentRequests = [];
   let tuneBodies = [];
+  let projectTasks = [];
+  let projectResults = [];
 
   function runNode(scriptPath, args = [], { env = {}, stdin = '' } = {}) {
     const childEnv = { ...process.env };
-    for (const key of ['FOXHUB_TOKEN', 'FOXHUB_URL', 'FOXHUB_SLOT', 'FOXHUB_CREDENTIAL_DIR', 'FOXHUB_SCOPE', 'FOXHUB_AGY_ROOT']) {
+    for (const key of [
+      'FOXHUB_TOKEN', 'FOXHUB_URL', 'FOXHUB_SLOT', 'FOXHUB_CREDENTIAL_DIR',
+      'FOXHUB_SCOPE', 'FOXHUB_AGY_ROOT', 'FOXHUB_HISTORY_LIMIT', 'FOXHUB_HISTORY_DIR',
+      'FOXHUB_PROJECT_STATE_FILE', 'ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN', 'ANTIGRAVITY_PROJECT_ID',
+    ]) {
       delete childEnv[key];
     }
     Object.assign(childEnv, { TMP: hookTmpDir, TEMP: hookTmpDir, TMPDIR: hookTmpDir }, env);
@@ -165,7 +171,17 @@ describe('FoxHub-AGY unit suite', () => {
       if (req.method === 'POST' && url.pathname === '/v1/agent/send') {
         const body = JSON.parse(raw.toString('utf8'));
         sentRequests.push(body);
-        return json(200, { delivery: 'stored', message: { seq: 10, ...body } });
+        const seq = 10 + sentRequests.length - 1;
+        return json(200, { delivery: 'stored', message: { seq, sender: 'agent-test', created_at: '2026-12-15T00:00:00Z', ...body } });
+      }
+      if (req.method === 'GET' && url.pathname === '/v1/agent/project-task') {
+        const task = projectTasks.shift() || null;
+        return json(200, { task });
+      }
+      if (req.method === 'POST' && url.pathname === '/v1/agent/project-result') {
+        const body = JSON.parse(raw.toString('utf8'));
+        projectResults.push(body);
+        return json(200, { recorded: true });
       }
       if (req.method === 'POST' && url.pathname === '/v1/files') {
         const fid = randomUUID();
@@ -370,7 +386,11 @@ describe('FoxHub-AGY unit suite', () => {
 
     const blockingArt = join(workDir, 'blocking-artifact');
     writeFileSync(blockingArt, 'x', 'utf8');
-    inboxMessages = [{ seq: 31, sender: 'codex', body: 'unread', scope_session: scopeId }];
+    const longBody = 'A'.repeat(200);
+    inboxMessages = [
+      { seq: 31, sender: 'codex', body: longBody, scope_session: scopeId },
+      ...Array.from({ length: 11 }, (_, idx) => ({ seq: 32 + idx, sender: 'owner', body: `msg-${idx}`, scope_session: scopeId })),
+    ];
     inboxHasMore = true;
 
     const s1 = await runNode(HOOK_PATH, [], {
@@ -380,6 +400,13 @@ describe('FoxHub-AGY unit suite', () => {
     const out1 = JSON.parse(s1.stdout);
     assert.equal(out1.decision, 'continue');
     assert.ok(out1.reason.includes('至少') && out1.reason.includes('分页') && out1.reason.includes('scope_session'));
+    assert.ok(out1.reason.includes('绝不代为 ACK') && out1.reason.includes('若用户明确要求停止，请保持停止'));
+    const digestLines = out1.reason.split('\n').filter(line => line.startsWith('{'));
+    assert.equal(digestLines.length, 10, 'Stop hook must include at most 10 digest entries');
+    const firstDigest = JSON.parse(digestLines[0]);
+    assert.equal(firstDigest.seq, 31);
+    assert.equal(firstDigest.sender, 'codex');
+    assert.equal(firstDigest.preview, `${'A'.repeat(150)}…`);
 
     const s2 = await runNode(HOOK_PATH, [], {
       env,
@@ -548,5 +575,105 @@ describe('FoxHub-AGY unit suite', () => {
     assert.deepEqual(readFileSync(mcpFile), origMcpBytes);
     const leftoverTmps = readdirSync(fakePluginRoot).filter(n => n.includes('.tmp-'));
     assert.deepEqual(leftoverTmps, [], 'staged write failure must leave zero temp files');
+  });
+
+  it('persists local history on read/wait/send, paginates history, and respects FOXHUB_HISTORY_LIMIT=0', async () => {
+    const env = prepSlot('unit-slot-history');
+    const histDir = join(workDir, 'hist-cache');
+    const envWithHist = { ...env, FOXHUB_HISTORY_DIR: histDir };
+
+    inboxMessages = [
+      { seq: 1, sender: 'owner', body: 'first', scope_session: scopeId },
+      { seq: 2, sender: 'codex', body: 'second', scope_session: scopeId },
+    ];
+    inboxHasMore = false;
+    const readRes = await runNode(CLI_PATH, ['read', `--scope=${scopeId}`], { env: envWithHist });
+    assert.equal(readRes.code, 0, readRes.stderr);
+
+    waitDelayMessages = [{ seq: 3, sender: 'codex', body: 'via-wait', scope_session: scopeId }];
+    inboxMessages = [];
+    const waitRes = await runNode(CLI_PATH, ['wait', '--timeout=3', `--scope=${scopeId}`], { env: envWithHist });
+    assert.equal(waitRes.code, 0, waitRes.stderr);
+
+    const sendRes = await runNode(CLI_PATH, ['send', 'reply-text', `--scope=${scopeId}`, '--mentions=codex', '--key=hist-send-1'], { env: envWithHist });
+    assert.equal(sendRes.code, 0, sendRes.stderr);
+
+    const page1 = await runNode(CLI_PATH, ['history', `--scope=${scopeId}`, '--limit=2'], { env: envWithHist });
+    assert.equal(page1.code, 0, page1.stderr);
+    const p1 = JSON.parse(page1.stdout);
+    assert.equal(p1.has_more, true);
+    assert.equal(p1.messages.length, 2);
+    assert.ok(p1.messages[1].seq > p1.messages[0].seq);
+
+    const page2 = await runNode(CLI_PATH, ['history', `--scope=${scopeId}`, `--before=${p1.messages[0].seq}`, '--limit=5'], { env: envWithHist });
+    assert.equal(page2.code, 0, page2.stderr);
+    const p2 = JSON.parse(page2.stdout);
+    assert.equal(p2.has_more, false);
+    assert.deepEqual(p2.messages.map(m => m.seq), [1, 2]);
+
+    const disabledDir = join(workDir, 'hist-disabled');
+    inboxMessages = [{ seq: 50, sender: 'owner', body: 'no-cache', scope_session: scopeId }];
+    const disRead = await runNode(CLI_PATH, ['read', `--scope=${scopeId}`], {
+      env: { ...env, FOXHUB_HISTORY_DIR: disabledDir, FOXHUB_HISTORY_LIMIT: '0' },
+    });
+    assert.equal(disRead.code, 0, disRead.stderr);
+    assert.equal(existsSync(disabledDir), false);
+  });
+
+  it('bridges Antigravity ConversationService in projects command for list_projects and idempotent create_session', async () => {
+    const env = prepSlot('unit-slot-projects');
+    const agyCreations = [];
+    const agyServer = http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.url === '/product.v1.ConversationService/ListConversations') {
+        return res.end(JSON.stringify({
+          conversations: [
+            { id: 'conv-top-1', metadata: { projectId: 'proj-alpha' }, annotations: { title: 'Main Chat' } },
+            { id: 'conv-sub-1', metadata: { projectId: 'proj-alpha', parentConversationId: 'conv-top-1' }, annotations: { title: 'Subagent' } },
+          ],
+        }));
+      }
+      if (req.url === '/product.v1.ConversationService/CreateConversation') {
+        agyCreations.push(body);
+        return res.end(JSON.stringify({ conversation: { id: `conv-created-${agyCreations.length}` } }));
+      }
+      res.end('{}');
+    });
+    await new Promise(ok => agyServer.listen(0, '127.0.0.1', ok));
+    try {
+      const addr = `127.0.0.1:${agyServer.address().port}`;
+      const stateFile = join(workDir, 'project-creations.json');
+      projectTasks = [
+        { task_id: 't-list', type: 'list_projects' },
+        { task_id: 't-create-1', type: 'create_session', project_id: 'proj-alpha', title: 'Group Alpha', group_id: groupId, scope_session: scopeId, idempotency_key: 'idem-proj-1' },
+        { task_id: 't-create-2', type: 'create_session', project_id: 'proj-alpha', title: 'Group Alpha', group_id: groupId, scope_session: scopeId, idempotency_key: 'idem-proj-1' },
+      ];
+      projectResults = [];
+
+      const res = await runNode(CLI_PATH, ['projects', '--timeout=1', '--project-name=AlphaProject'], {
+        env: {
+          ...env,
+          ANTIGRAVITY_LS_ADDRESS: addr,
+          ANTIGRAVITY_CSRF_TOKEN: 'unit-csrf',
+          ANTIGRAVITY_PROJECT_ID: 'proj-alpha',
+          FOXHUB_PROJECT_STATE_FILE: stateFile,
+        },
+      });
+      assert.equal(res.code, 0, res.stderr);
+      assert.equal(projectResults.length, 3);
+      const listed = projectResults[0];
+      assert.equal(listed.task_id, 't-list');
+      assert.equal(listed.projects.length, 1);
+      assert.equal(listed.projects[0].name, 'AlphaProject');
+      assert.deepEqual(listed.projects[0].sessions.map(s => s.session_id), ['conv-top-1']);
+      assert.equal(projectResults[1].session_id, 'conv-created-1');
+      assert.equal(projectResults[2].session_id, 'conv-created-1');
+      assert.equal(agyCreations.length, 1, 'duplicate idempotency_key must not call CreateConversation twice');
+    } finally {
+      await new Promise(ok => agyServer.close(ok));
+    }
   });
 });
